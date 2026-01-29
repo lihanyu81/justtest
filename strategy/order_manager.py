@@ -98,35 +98,59 @@ class OrderManager:
 
         return best_bid, best_ask
 
-    async def place_bbo_order(self, side: str, quantity: Decimal) -> str:
-        """Place a BBO order on EdgeX."""
-        best_bid, best_ask = await self.fetch_edgex_bbo_prices()
-
-        if side.lower() == 'buy':
-            order_price = best_ask - self.edgex_tick_size
-            order_side = OrderSide.BUY
-        else:
-            order_price = best_bid + self.edgex_tick_size
-            order_side = OrderSide.SELL
-
-        self.edgex_client_order_id = str(int(time.time() * 1000))
-        order_result = await self.edgex_client.create_limit_order(
-            contract_id=self.edgex_contract_id,
-            size=str(quantity),
-            price=str(self.round_to_tick(order_price)),
-            side=order_side,
-            post_only=True,
-            client_order_id=self.edgex_client_order_id
+    def _is_edgex_retryable(self, e: BaseException) -> bool:
+        """True if EdgeX error is retryable (DEADLINE_EXCEEDED, UNAVAILABLE, JRAFT_LEADER_NOT_FOUND)."""
+        s = str(e)
+        return any(
+            k in s for k in ("DEADLINE_EXCEEDED", "UNAVAILABLE", "JRAFT_LEADER_NOT_FOUND")
         )
 
-        if not order_result or 'data' not in order_result:
-            raise Exception("Failed to place order")
+    async def place_bbo_order(self, side: str, quantity: Decimal) -> str:
+        """Place a BBO order on EdgeX. Retries on DEADLINE_EXCEEDED, UNAVAILABLE, JRAFT_LEADER_NOT_FOUND."""
+        max_retries = 3
+        retry_delay = 1.5
 
-        order_id = order_result['data'].get('orderId')
-        if not order_id:
-            raise Exception("No order ID in response")
+        for attempt in range(max_retries):
+            try:
+                best_bid, best_ask = await self.fetch_edgex_bbo_prices()
 
-        return order_id
+                if side.lower() == 'buy':
+                    order_price = best_ask - self.edgex_tick_size
+                    order_side = OrderSide.BUY
+                else:
+                    order_price = best_bid + self.edgex_tick_size
+                    order_side = OrderSide.SELL
+
+                self.edgex_client_order_id = str(int(time.time() * 1000))
+                order_result = await self.edgex_client.create_limit_order(
+                    contract_id=self.edgex_contract_id,
+                    size=str(quantity),
+                    price=str(self.round_to_tick(order_price)),
+                    side=order_side,
+                    post_only=True,
+                    client_order_id=self.edgex_client_order_id
+                )
+
+                if not order_result or 'data' not in order_result:
+                    raise Exception("Failed to place order")
+
+                order_id = order_result['data'].get('orderId')
+                if not order_id:
+                    raise Exception("No order ID in response")
+
+                return order_id
+            except ValueError as e:
+                if self._is_edgex_retryable(e) and attempt < max_retries - 1:
+                    self.logger.warning(
+                        "EdgeX transient error (%s), retry %s/%s in %ss...",
+                        str(e)[:60],
+                        attempt + 1,
+                        max_retries,
+                        retry_delay,
+                    )
+                    await asyncio.sleep(retry_delay)
+                    continue
+                raise
 
     async def place_edgex_post_only_order(self, side: str, quantity: Decimal, stop_flag) -> bool:
         """Place a post-only order on EdgeX."""
@@ -282,3 +306,73 @@ class OrderManager:
     def get_edgex_client_order_id(self) -> str:
         """Get current EdgeX client order ID."""
         return self.edgex_client_order_id
+
+    async def place_edgex_market_order(self, side: str, quantity: Decimal) -> Optional[str]:
+        """Place a market order on EdgeX (for flatten). side 'buy' or 'sell'. Retries on UNAVAILABLE, JRAFT_LEADER_NOT_FOUND."""
+        if not self.edgex_client:
+            return None
+        max_retries = 3
+        retry_delay = 1.5
+        for attempt in range(max_retries):
+            try:
+                cid = str(int(time.time() * 1000))
+                res = await self.edgex_client.create_market_order(
+                    contract_id=self.edgex_contract_id,
+                    size=str(quantity),
+                    side=OrderSide.BUY if side.lower() == "buy" else OrderSide.SELL,
+                    client_order_id=cid,
+                )
+                if not res or "data" not in res:
+                    return None
+                return res["data"].get("orderId")
+            except ValueError as e:
+                if self._is_edgex_retryable(e) and attempt < max_retries - 1:
+                    self.logger.warning(
+                        "EdgeX market order %s, retry %s/%s in %ss...",
+                        str(e)[:80],
+                        attempt + 1,
+                        max_retries,
+                        retry_delay,
+                    )
+                    await asyncio.sleep(retry_delay)
+                    continue
+                self.logger.error("❌ EdgeX market order failed: %s", e)
+                return None
+            except Exception as e:
+                self.logger.error("❌ EdgeX market order failed: %s", e)
+                return None
+        return None
+
+    async def place_lighter_flatten_order(self, side: str, quantity: Decimal) -> Optional[str]:
+        """Place aggressive limit order on Lighter to flatten. side 'buy' or 'sell'."""
+        if not self.lighter_client:
+            return None
+        best_bid, best_ask = self.order_book_manager.get_lighter_best_levels()
+        if not best_bid or not best_ask:
+            self.logger.warning("⚠️ Lighter order book not ready for flatten")
+            return None
+        is_ask = side.lower() == "sell"
+        price = (best_bid[0] * Decimal("0.998")) if is_ask else (best_ask[0] * Decimal("1.002"))
+        try:
+            coid = int(time.time() * 1000)
+            tx_info, err = self.lighter_client.sign_create_order(
+                market_index=self.lighter_market_index,
+                client_order_index=coid,
+                base_amount=int(quantity * self.base_amount_multiplier),
+                price=int(price * self.price_multiplier),
+                is_ask=is_ask,
+                order_type=self.lighter_client.ORDER_TYPE_LIMIT,
+                time_in_force=self.lighter_client.ORDER_TIME_IN_FORCE_GOOD_TILL_TIME,
+                reduce_only=False,
+                trigger_price=0,
+            )
+            if err:
+                raise Exception(err)
+            tx_hash = await self.lighter_client.send_tx(
+                tx_type=self.lighter_client.TX_TYPE_CREATE_ORDER,
+                tx_info=tx_info,
+            )
+            return str(tx_hash) if tx_hash else None
+        except Exception as e:
+            self.logger.error(f"❌ Lighter flatten order failed: {e}")
+            return None

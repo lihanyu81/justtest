@@ -107,3 +107,47 @@ class PositionTracker:
     def get_net_position(self) -> Decimal:
         """Get net position across both exchanges."""
         return self.edgex_position + self.lighter_position
+
+    async def get_edgex_balance(self):
+        """Get EdgeX available balance (USDT). Returns float or None on error."""
+        if not self.edgex_client:
+            return None
+        try:
+            raw = await self.edgex_client.get_account_asset()
+            if not raw:
+                return None
+            d = raw.get("data") if isinstance(raw, dict) and "data" in raw else raw
+            if not isinstance(d, dict):
+                return None
+            models = d.get("collateralAssetModelList") or []
+            if models:
+                v = models[0].get("availableAmount") or models[0].get("totalEquity") or 0
+                return float(v) if v is not None else None
+            coll = d.get("collateralList") or []
+            if coll:
+                v = coll[0].get("amount") or 0
+                return float(v) if v is not None else None
+            return None
+        except Exception as e:
+            self.logger.warning(f"⚠️ get_edgex_balance: {e}")
+            return None
+
+    async def get_lighter_balance(self):
+        """Get Lighter available balance (USDT). Returns float or None on error."""
+        url = f"{self.lighter_base_url}/api/v1/account"
+        params = {"by": "index", "value": self.account_index}
+        try:
+            r = requests.get(url, headers={"accept": "application/json"}, params=params, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            accounts = (data or {}).get("accounts") or []
+            if not accounts:
+                return None
+            acc = accounts[0]
+            v = acc.get("available_balance") or acc.get("collateral")
+            if v is not None:
+                return float(v)
+            return None
+        except Exception as e:
+            self.logger.warning(f"⚠️ get_lighter_balance: {e}")
+            return None

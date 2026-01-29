@@ -2,7 +2,11 @@ import asyncio
 import sys
 import argparse
 from decimal import Decimal
+
 import dotenv
+
+# Load .env before importing strategy (Telegram etc. read env at import time)
+dotenv.load_dotenv()
 
 from strategy.edgex_arb import EdgexArb
 
@@ -43,8 +47,6 @@ def validate_exchange(exchange):
 async def main():
     """Main entry point that creates and runs the cross-exchange arbitrage bot."""
     args = parse_arguments()
-
-    dotenv.load_dotenv()
 
     # Validate exchange
     validate_exchange(args.exchange)

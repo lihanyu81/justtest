@@ -12,3 +12,11 @@ EDGEX_WS_URL=wss://quote.edgex.exchange
 API_KEY_PRIVATE_KEY=your_api_key_private_key_here
 LIGHTER_ACCOUNT_INDEX=your_account_index
 LIGHTER_API_KEY_INDEX=your_api_key_index
+
+# Telegram Bot Configuration (Optional)
+# Telegram bot token from @BotFather
+TELEGRAM_BOT_TOKEN=your_telegram_bot_token
+# Telegram group chat ID (can be negative for groups)
+TELEGRAM_GROUP_ID=your_telegram_group_id
+# Account label for identification in Telegram messages
+ACCOUNT_LABEL=A1

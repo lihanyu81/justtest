@@ -7,6 +7,7 @@ import sys
 import time
 import requests
 import traceback
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Tuple
 
@@ -18,6 +19,57 @@ from .order_book_manager import OrderBookManager
 from .websocket_manager import WebSocketManagerWrapper
 from .order_manager import OrderManager
 from .position_tracker import PositionTracker
+
+# Telegram configuration (read from environment variables)
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_GROUP_ID = os.getenv("TELEGRAM_GROUP_ID", "").strip()
+ACCOUNT_LABEL = (os.getenv("ACCOUNT_LABEL", "") or "A1").strip()
+
+
+def _next_telegram_slot_ts() -> float:
+    """Next :00 or :30 timestamp >= now."""
+    t = time.localtime()
+    now = datetime(t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+    base = now.replace(minute=0, second=0, microsecond=0)
+    slot0 = base
+    slot30 = base.replace(minute=30)
+    next_hour = base + timedelta(hours=1)
+    if now <= slot0:
+        return slot0.timestamp()
+    if now <= slot30:
+        return slot30.timestamp()
+    return next_hour.timestamp()
+
+
+_telegram_no_config_logged = False
+
+
+def send_telegram(text: str, logger=None) -> bool:
+    """Send message to Telegram group. Returns True on success."""
+    global _telegram_no_config_logged
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_GROUP_ID:
+        if logger and not _telegram_no_config_logged:
+            _telegram_no_config_logged = True
+            logger.warning(
+                "Telegram 未配置: 请在 .env 中设置 TELEGRAM_BOT_TOKEN、TELEGRAM_GROUP_ID"
+            )
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        r = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_GROUP_ID, "text": text, "disable_web_page_preview": True},
+            timeout=10,
+        )
+        data = r.json() if r.text else {}
+        ok = r.ok and data.get("ok") is True
+        if not ok and logger:
+            logger.warning("Telegram send failed (HTTP %s): %s", r.status_code, (data.get("description") or r.text)[:200])
+        return bool(ok)
+    except Exception as e:
+        if logger:
+            logger.warning("Telegram send error: %s", e)
+        return False
 
 
 class Config:
@@ -78,6 +130,19 @@ class EdgexArb:
 
         # Position tracker (will be initialized after clients)
         self.position_tracker = None
+
+        # Threshold series: Lighter买一-edgeX卖一 (long) / edgeX买一-Lighter卖一 (short); 1s sampling
+        self.history_long: list = []
+        self.history_short: list = []
+        self.min_samples = 100
+        self.threshold_offset = 10
+        self.min_balance_usdt = 10
+        self.position_zero_threshold = Decimal("0.0001")
+        self.flatten_sleep_sec = 4
+        self.flatten_max_attempts = 60
+
+        self._exit_reason = None
+        self._next_telegram_ts = 0.0
 
         # Setup callbacks
         self._setup_callbacks()
@@ -241,6 +306,8 @@ class EdgexArb:
             return
 
         self.stop_flag = True
+        if self._exit_reason is None and signum is not None:
+            self._exit_reason = "user"
 
         if signum is not None:
             self.logger.info("\n🛑 Stopping...")
@@ -271,6 +338,40 @@ class EdgexArb:
 
         # Note: Async cleanup will be handled in run() finally block
 
+    async def _shutdown_flatten_positions(self):
+        """Market flatten both sides until both positions are ~0."""
+        if not self.position_tracker or not self.order_manager.edgex_client or not self.order_manager.lighter_client:
+            return
+        self.logger.info("🛑 Flattening positions (market close both sides)…")
+        for attempt in range(1, self.flatten_max_attempts + 1):
+            try:
+                ex = await self.position_tracker.get_edgex_position()
+                li = await self.position_tracker.get_lighter_position()
+            except Exception as e:
+                self.logger.warning(f"⚠️ Flatten: get positions failed: {e}")
+                await asyncio.sleep(self.flatten_sleep_sec)
+                continue
+            ex_abs = abs(ex)
+            li_abs = abs(li)
+            if ex_abs <= self.position_zero_threshold and li_abs <= self.position_zero_threshold:
+                self.logger.info("✅ Flatten done. Both positions ~0.")
+                return
+            self.logger.info(
+                f"   Flatten attempt {attempt}/{self.flatten_max_attempts} | "
+                f"EdgeX {ex:.4f} Lighter {li:.4f}")
+            if ex_abs > self.position_zero_threshold:
+                side_ex = "sell" if ex > 0 else "buy"
+                oid = await self.order_manager.place_edgex_market_order(side_ex, ex_abs)
+                if oid:
+                    self.logger.info(f"   EdgeX flatten {side_ex} {ex_abs} orderId={oid}")
+            if li_abs > self.position_zero_threshold:
+                side_li = "sell" if li > 0 else "buy"
+                oid = await self.order_manager.place_lighter_flatten_order(side_li, li_abs)
+                if oid:
+                    self.logger.info(f"   Lighter flatten {side_li} {li_abs}")
+            await asyncio.sleep(self.flatten_sleep_sec)
+        self.logger.warning("⚠️ Flatten max attempts reached, exiting.")
+
     async def _async_cleanup(self):
         """Async cleanup for aiohttp sessions and other async resources."""
         if self._cleanup_done:
@@ -278,12 +379,24 @@ class EdgexArb:
 
         self._cleanup_done = True
 
-        # Close EdgeX client (closes aiohttp sessions) with timeout
+        # Disconnect WebSocket first to stop traffic, then close REST client (aiohttp)
         try:
+            if self.edgex_ws_manager:
+                self.edgex_ws_manager.disconnect_all()
+                self.logger.info("🔌 EdgeX WebSocket disconnected")
+        except Exception as e:
+            self.logger.error(f"Error disconnecting EdgeX WebSocket manager: {e}")
+
+        connector = None
+        try:
+            if self.edgex_client:
+                ac = getattr(self.edgex_client, "async_client", None)
+                if ac and getattr(ac, "_session", None) and not getattr(ac._session, "closed", True):
+                    connector = getattr(ac._session, "connector", None)
             if self.edgex_client:
                 await asyncio.wait_for(
                     self.edgex_client.close(),
-                    timeout=2.0
+                    timeout=10.0
                 )
                 self.logger.info("🔌 EdgeX client closed")
         except asyncio.TimeoutError:
@@ -291,12 +404,12 @@ class EdgexArb:
         except Exception as e:
             self.logger.error(f"Error closing EdgeX client: {e}")
 
-        # Close EdgeX WebSocket manager connections
-        try:
-            if self.edgex_ws_manager:
-                self.edgex_ws_manager.disconnect_all()
-        except Exception as e:
-            self.logger.error(f"Error disconnecting EdgeX WebSocket manager: {e}")
+        if connector and not getattr(connector, "closed", True):
+            try:
+                await connector.close()
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
 
     def setup_signal_handlers(self):
         """Setup signal handlers for graceful shutdown."""
@@ -508,8 +621,19 @@ class EdgexArb:
         self.position_tracker.edgex_position = await self.position_tracker.get_edgex_position()
         self.position_tracker.lighter_position = await self.position_tracker.get_lighter_position()
 
-        # Main trading loop
+        msg = f"【edgeX Maker套利】【{ACCOUNT_LABEL}】套利程序已启动 | {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        if send_telegram(msg, self.logger):
+            self.logger.info("📤 Telegram: 套利程序已启动")
+        else:
+            self.logger.warning("Telegram 启动通知未发送，请检查 .env 中 TELEGRAM_BOT_TOKEN、TELEGRAM_GROUP_ID")
+
+        # Main trading loop: 1s sampling, collect 100 then trade on avg+10
+        cycle_interval = 1.0
+        balance_check_interval = 10
+        last_balance_check = 0.0
+
         while not self.stop_flag:
+            cycle_start = time.time()
             try:
                 ex_best_bid, ex_best_ask = await asyncio.wait_for(
                     self.order_manager.fetch_edgex_bbo_prices(),
@@ -517,49 +641,118 @@ class EdgexArb:
                 )
             except asyncio.TimeoutError:
                 self.logger.warning("⚠️ Timeout fetching EdgeX BBO prices")
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(cycle_interval)
                 continue
             except Exception as e:
                 self.logger.error(f"⚠️ Error fetching EdgeX BBO prices: {e}")
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(cycle_interval)
                 continue
 
             lighter_bid, lighter_ask = self.order_book_manager.get_lighter_bbo()
+            if not all([lighter_bid, lighter_ask, ex_best_bid, ex_best_ask]):
+                await asyncio.sleep(cycle_interval)
+                continue
 
-            # Determine if we should trade
-            long_ex = False
-            short_ex = False
-            if (lighter_bid and ex_best_bid and
-                    lighter_bid - ex_best_bid > self.long_ex_threshold):
-                long_ex = True
-            elif (ex_best_ask and lighter_ask and
-                  ex_best_ask - lighter_ask > self.short_ex_threshold):
-                short_ex = True
+            diff_long = float(lighter_bid - ex_best_ask)
+            diff_short = float(ex_best_bid - lighter_ask)
+            self.history_long.append(diff_long)
+            self.history_short.append(diff_short)
 
-            # Log BBO data
+            n = len(self.history_long)
+            if n < self.min_samples:
+                if n % 20 == 0 or n == 1:
+                    self.logger.info(f"📊 Collecting… {n}/{self.min_samples}")
+                await asyncio.sleep(max(0, cycle_interval - (time.time() - cycle_start)))
+                continue
+
+            avg_long = sum(self.history_long) / len(self.history_long)
+            avg_short = sum(self.history_short) / len(self.history_short)
+            if n == self.min_samples:
+                self.logger.info(
+                    f"📊 Ready. avg(long)={avg_long:.2f} avg(short)={avg_short:.2f} "
+                    f"thresholds avg+{self.threshold_offset}"
+                )
+                self._next_telegram_ts = _next_telegram_slot_ts()
+            th_long = avg_long + self.threshold_offset
+            th_short = avg_short + self.threshold_offset
+
+            long_ex = diff_long > th_long
+            short_ex = diff_short > th_short
+
+            if time.time() >= self._next_telegram_ts:
+                try:
+                    eb = await self.position_tracker.get_edgex_balance()
+                    lb = await self.position_tracker.get_lighter_balance()
+                    ex_pos = self.position_tracker.get_current_edgex_position()
+                    li_pos = self.position_tracker.get_current_lighter_position()
+                    eb_s = f"{eb:.2f}" if eb is not None else "—"
+                    lb_s = f"{lb:.2f}" if lb is not None else "—"
+                    txt = (
+                        f"【edgeX Maker套利】【{ACCOUNT_LABEL}】整点/半点\n"
+                        f"EdgeX 可用 {eb_s} U 仓位 {ex_pos:.4f}\n"
+                        f"Lighter 可用 {lb_s} U 仓位 {li_pos:.4f}\n"
+                        f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
+                    )
+                    if send_telegram(txt, self.logger):
+                        self.logger.info("📤 Telegram: 整点/半点已发送")
+                except Exception as e:
+                    self.logger.warning("⚠️ Telegram 整点/半点失败: %s", e)
+                self._next_telegram_ts = _next_telegram_slot_ts()
+
             self.data_logger.log_bbo_to_csv(
                 maker_bid=ex_best_bid,
                 maker_ask=ex_best_ask,
-                lighter_bid=lighter_bid if lighter_bid else Decimal('0'),
-                lighter_ask=lighter_ask if lighter_ask else Decimal('0'),
+                lighter_bid=lighter_bid,
+                lighter_ask=lighter_ask,
                 long_maker=long_ex,
                 short_maker=short_ex,
-                long_maker_threshold=self.long_ex_threshold,
-                short_maker_threshold=self.short_ex_threshold
+                long_maker_threshold=Decimal(str(th_long)),
+                short_maker_threshold=Decimal(str(th_short)),
             )
+
+            if time.time() - last_balance_check >= balance_check_interval:
+                last_balance_check = time.time()
+                try:
+                    eb = await self.position_tracker.get_edgex_balance()
+                    lb = await self.position_tracker.get_lighter_balance()
+                    if eb is not None and lb is not None and (eb < self.min_balance_usdt or lb < self.min_balance_usdt):
+                        self.logger.warning(
+                            f"⚠️ Low balance: EdgeX {eb:.2f} U, Lighter {lb:.2f} U "
+                            f"(min {self.min_balance_usdt} U). Normal exit.")
+                        self._exit_reason = "low_balance"
+                        self.stop_flag = True
+                        break
+                except Exception as e:
+                    self.logger.warning(f"⚠️ Balance check failed: {e}")
 
             if self.stop_flag:
                 break
 
-            # Execute trades
-            if (self.position_tracker.get_current_edgex_position() < self.max_position and
-                    long_ex):
+            if self.position_tracker.get_current_edgex_position() < self.max_position and long_ex:
+                self._log_trigger_bbo("long", ex_best_bid, ex_best_ask, lighter_bid, lighter_ask, diff_long, avg_long)
                 await self._execute_long_trade()
-            elif (self.position_tracker.get_current_edgex_position() > -1 * self.max_position and
-                  short_ex):
+            elif self.position_tracker.get_current_edgex_position() > -1 * self.max_position and short_ex:
+                self._log_trigger_bbo("short", ex_best_bid, ex_best_ask, lighter_bid, lighter_ask, diff_short, avg_short)
                 await self._execute_short_trade()
-            else:
-                await asyncio.sleep(0.05)
+
+            if self.stop_flag:
+                break
+
+            elapsed = time.time() - cycle_start
+            await asyncio.sleep(max(0, cycle_interval - elapsed))
+
+    def _log_trigger_bbo(self, side: str, ex_bid, ex_ask, li_bid, li_ask, diff: float, avg: float):
+        """Log BBO and average advantage when seizing an order opportunity."""
+        self.logger.info(
+            "📌 下单机会(%s) | EdgeX 买一 %s 卖一 %s | Lighter 买一 %s 卖一 %s | 瞬时优势 %.2f 平均优势 %.2f",
+            side,
+            ex_bid,
+            ex_ask,
+            li_bid,
+            li_ask,
+            diff,
+            avg,
+        )
 
     async def _execute_long_trade(self):
         """Execute a long trade (buy on EdgeX, sell on Lighter)."""
@@ -599,7 +792,17 @@ class EdgexArb:
         if abs(self.position_tracker.get_net_position()) > self.order_quantity * 2:
             self.logger.error(
                 f"❌ Position diff is too large: {self.position_tracker.get_net_position()}")
-            sys.exit(1)
+            ex_p = self.position_tracker.edgex_position
+            li_p = self.position_tracker.lighter_position
+            imb = (
+                f"【edgeX Maker套利】【{ACCOUNT_LABEL}】仓位不平衡，请检查仓位\n"
+                f"EdgeX {ex_p:.4f} Lighter {li_p:.4f} 净 {ex_p + li_p:.4f}\n"
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            send_telegram(imb, self.logger)
+            self._exit_reason = "position_imbalance"
+            self.stop_flag = True
+            return
 
         self.order_manager.order_execution_complete = False
         self.order_manager.waiting_for_lighter_fill = False
@@ -615,7 +818,9 @@ class EdgexArb:
                 return
             self.logger.error(f"⚠️ Error in trading loop: {e}")
             self.logger.error(f"⚠️ Full traceback: {traceback.format_exc()}")
-            sys.exit(1)
+            self._exit_reason = "exception"
+            self.stop_flag = True
+            return
 
         start_time = time.time()
         while not self.order_manager.order_execution_complete and not self.stop_flag:
@@ -671,7 +876,17 @@ class EdgexArb:
         if abs(self.position_tracker.get_net_position()) > self.order_quantity * 2:
             self.logger.error(
                 f"❌ Position diff is too large: {self.position_tracker.get_net_position()}")
-            sys.exit(1)
+            ex_p = self.position_tracker.edgex_position
+            li_p = self.position_tracker.lighter_position
+            imb = (
+                f"【edgeX Maker套利】【{ACCOUNT_LABEL}】仓位不平衡，请检查仓位\n"
+                f"EdgeX {ex_p:.4f} Lighter {li_p:.4f} 净 {ex_p + li_p:.4f}\n"
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            send_telegram(imb, self.logger)
+            self._exit_reason = "position_imbalance"
+            self.stop_flag = True
+            return
 
         self.order_manager.order_execution_complete = False
         self.order_manager.waiting_for_lighter_fill = False
@@ -687,7 +902,9 @@ class EdgexArb:
                 return
             self.logger.error(f"⚠️ Error in trading loop: {e}")
             self.logger.error(f"⚠️ Full traceback: {traceback.format_exc()}")
-            sys.exit(1)
+            self._exit_reason = "exception"
+            self.stop_flag = True
+            return
 
         start_time = time.time()
         while not self.order_manager.order_execution_complete and not self.stop_flag:
@@ -713,15 +930,45 @@ class EdgexArb:
             await self.trading_loop()
         except KeyboardInterrupt:
             self.logger.info("\n🛑 Received interrupt signal...")
+            if self._exit_reason is None:
+                self._exit_reason = "user"
         except asyncio.CancelledError:
             self.logger.info("\n🛑 Task cancelled...")
+            if self._exit_reason is None:
+                self._exit_reason = "user"
+        except Exception as e:
+            self.logger.error(f"Trading loop exception: {e}")
+            self.logger.error(traceback.format_exc())
+            if self._exit_reason is None:
+                self._exit_reason = "exception"
         finally:
             self.logger.info("🔄 Cleaning up...")
-            self.shutdown()
-            # Ensure async cleanup is done with timeout
+            reason = getattr(self, "_exit_reason", None)
+            if reason == "low_balance":
+                suffix = "（可用余额不足）"
+            elif reason == "user":
+                suffix = "（人工干预）"
+            elif reason == "position_imbalance":
+                suffix = "（仓位异常）"
+            elif reason == "exception":
+                suffix = "（异常退出）"
+            else:
+                suffix = ""
+            close_msg = (
+                f"【edgeX Maker套利】【{ACCOUNT_LABEL}】程序已关闭{suffix} | "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            if send_telegram(close_msg, self.logger):
+                self.logger.info("📤 Telegram: 程序已关闭已发送")
             try:
-                await asyncio.wait_for(self._async_cleanup(), timeout=5.0)
+                await self._shutdown_flatten_positions()
+            except Exception as e:
+                self.logger.error(f"Error during flatten: {e}")
+            self.shutdown()
+            try:
+                await asyncio.wait_for(self._async_cleanup(), timeout=15.0)
             except asyncio.TimeoutError:
                 self.logger.warning("⚠️ Cleanup timeout, forcing exit")
             except Exception as e:
                 self.logger.error(f"Error during cleanup: {e}")
+            await asyncio.sleep(0.25)

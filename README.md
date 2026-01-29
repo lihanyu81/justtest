@@ -6,27 +6,6 @@
 
 ---
 
-## 邀请链接 (获得返佣以及福利)
-
-#### edgeX: [https://pro.edgex.exchange/referral/QUANT](https://pro.edgex.exchange/referral/QUANT)
-
-永久享受 VIP 1 费率；额外 10% 手续费返佣；10% 额外奖励积分
-
-#### Backpack: [https://backpack.exchange/join/quant](https://backpack.exchange/join/quant)
-
-使用我的推荐链接获得 35% 手续费返佣
-
-#### Paradex: [https://app.paradex.trade/r/quant](https://app.paradex.trade/r/quant)
-
-使用我的推荐链接获得 10% 手续费返佣以及 5% 积分加成
-
-#### grvt: [https://grvt.io/exchange/sign-up?ref=QUANT](https://grvt.io/exchange/sign-up?ref=QUANT)
-
-获得 1.3x 全网最高的积分加成；30% 手动反佣
-
-#### Extended: [https://app.extended.exchange/join/QUANT](https://app.extended.exchange/join/QUANT)
-
-10%的即时手续费减免；5% 积分加成
 
 ---
 
@@ -40,12 +19,14 @@
 
 ## 功能特性
 
-- 🔄 **跨交易所套利**：自动检测并利用两个交易所之间的价差
+- 🔄 **跨交易所套利**：自动检测并利用 edgeX 与 Lighter 之间的价差
 - 📊 **实时订单簿管理**：通过 WebSocket 实时监控订单簿变化
-- 📈 **仓位跟踪**：实时跟踪和管理交易仓位
-- 🛡️ **风险控制**：支持最大仓位限制和超时控制
-- 📝 **数据记录**：记录交易数据和统计信息
-- ⚡ **异步执行**：基于 asyncio 的高性能异步架构
+- 📈 **动态均值阈值**：每秒采样价差，先收集 100 条再交易，触发条件为「瞬时价差 > 滚动均值 + 10」
+- 📉 **仓位跟踪**：实时跟踪两边仓位，支持最大持仓限制
+- 🛡️ **风险控制**：最大仓位限制、超时控制、**可用余额监控**（任一侧 < 10 U 则市价平仓后退出）
+- 🛑 **优雅退出**：Ctrl+C 时市价平仓两边仓位，确认两边为 0 后再退出
+- 📝 **数据记录**：记录交易与 BBO 数据到 CSV
+- ⚡ **异步执行**：基于 asyncio 的异步架构
 
 ## 系统要求
 
@@ -111,14 +92,30 @@ EDGEX_WS_URL=wss://quote.edgex.exchange
 API_KEY_PRIVATE_KEY=your_api_key_private_key_here
 LIGHTER_ACCOUNT_INDEX=your_account_index
 LIGHTER_API_KEY_INDEX=your_api_key_index
+
+# Telegram 通知（可选）
+# 从 @BotFather 获取机器人 token
+TELEGRAM_BOT_TOKEN=your_telegram_bot_token
+# Telegram 群组 ID（群组 ID 可能为负数）
+TELEGRAM_GROUP_ID=your_telegram_group_id
+# 账户编号，用于在 Telegram 消息中标识账户
+ACCOUNT_LABEL=A1
 ```
 
 ## 使用方法
 
 ### 基本用法
+```bash
+# TMUX的基础指令
+tmux new -s edgeX1       # 新建会话
+tmux ls                # 列出会话
+tmux attach -t edgeX1     # 连接会话
+tmux kill-session -t edgeX1   #杀死会话
+```
+
 
 ```bash
-python arbitrage.py --ticker BTC --size 0.002 --max-position 0.1 --long-threshold 10 --short-threshold 10
+python arbitrage.py --ticker BTC --size 0.002 --max-position 0.3 --long-threshold 10 --short-threshold 10
 ```
 
 ### 命令行参数
@@ -127,9 +124,26 @@ python arbitrage.py --ticker BTC --size 0.002 --max-position 0.1 --long-threshol
 - `--ticker`：交易对符号（默认：BTC）
 - `--size`：每笔订单的交易数量（必需）
 - `--max-position`：最大持仓限制（必需）
-- `--long-threshold`：做多套利触发阈值（Lighter 买一价高于 edgeX 卖一价超过多少即做多 edgeX 套利，默认：10）
-- `--short-threshold`：做空套利触发阈值（edgeX 买一价高于 Lighter 卖一价超过多少即做空 edgeX 套利，默认：10）
+- `--long-threshold`：保留兼容，实际触发使用动态均值+10（见下）
+- `--short-threshold`：同上
 - `--fill-timeout`：限价单成交超时时间（秒，默认：5）
+
+### 策略逻辑（阈值与退出）
+
+- **采样**：每秒记录一次 `Lighter买一 - edgeX卖一`（long）、`edgeX买一 - Lighter卖一`（short），并持续计算滚动平均值。
+- **预热**：先收集 100 条数据再开始交易；之后持续用新数据更新均值。
+- **触发**：当瞬时 `Lighter买一 - edgeX卖一` > 平均(long) + 10 时，edgeX 限价开多、Lighter 开空；当瞬时 `edgeX买一 - Lighter卖一` > 平均(short) + 10 时，edgeX 开空、Lighter 开多。
+- **Ctrl+C 退出**：市价平仓两边仓位，循环检查直到两边仓位均为 0 后再退出。
+- **可用余额不足**：若 edgeX 或 Lighter 任一侧可用余额 < 10 U，按正常退出流程市价平仓两边后再退出。
+
+### Telegram 通知
+
+配置 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_GROUP_ID`、`ACCOUNT_LABEL` 后，机器人会向指定群组发送：
+
+1. **程序启动**：套利程序已启动（含账号编号、时间）
+2. **仓位不平衡**：两边仓位与净仓位，提醒检查仓位
+3. **整点 / 半点**：EdgeX、Lighter 可用余额与仓位
+4. **程序关闭**：关闭原因（人工干预 / 可用余额不足 / 仓位异常 / 异常退出）
 
 ### 使用示例
 
@@ -165,14 +179,14 @@ cross-exchange-arbitrage/
 
 ## 工作原理
 
-1. **订单簿监控**：通过 WebSocket 实时接收两个交易所的订单簿更新
-2. **价差检测**：计算两个交易所之间的价差
-3. **套利机会识别**：当价差超过阈值时，识别套利机会
+1. **订单簿监控**：通过 WebSocket 实时接收 edgeX、Lighter 的订单簿更新
+2. **价差采样**：每秒记录 `Lighter买一 - edgeX卖一`（做多阈值）、`edgeX买一 - Lighter卖一`（做空阈值），并计算滚动均值
+3. **预热与触发**：先收集 100 条数据再允许交易；当瞬时价差 > 对应均值 + 10 时触发套利
 4. **订单执行**：
-   - 在 edgeX 上挂 post-only 限价单（做市单，赚取手续费）
-   - 在 Lighter 上执行市价单完成对冲
-5. **仓位管理**：实时跟踪仓位，确保不超过最大持仓限制
-6. **风险控制**：监控订单成交状态，超时未成交则取消订单
+   - 做多：edgeX 限价开多，Lighter 开空
+   - 做空：edgeX 限价开空，Lighter 开多
+5. **仓位与余额**：实时跟踪两边仓位；每 10 秒检查可用余额，任一侧 < 10 U 则市价平仓后退出
+6. **退出平仓**：Ctrl+C 或低余额退出时，循环市价平仓两边直至仓位为 0，再关闭连接
 
 ## 注意事项
 
@@ -182,6 +196,7 @@ cross-exchange-arbitrage/
 - 建议先在测试环境或小额资金下测试
 - 注意网络延迟和交易所 API 限制
 - 定期检查仓位和资金状况
+- 程序启动后会先采集约 100 秒价差数据再开始交易；可用余额 < 10 U 将自动平仓退出
 
 ## 依赖说明
 
