@@ -140,6 +140,10 @@ class EdgexArb:
         self.position_zero_threshold = Decimal("0.0001")
         self.flatten_sleep_sec = 4
         self.flatten_max_attempts = 60
+        self._current_th_long: float = 0.0
+        self._current_th_short: float = 0.0
+        self.total_btc_traded: Decimal = Decimal("0")
+        self.total_pnl: Decimal = Decimal("0")
 
         self._exit_reason = None
         self._next_telegram_ts = 0.0
@@ -169,9 +173,12 @@ class EdgexArb:
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setLevel(logging.INFO)
 
-        # Create formatters
-        file_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        console_formatter = logging.Formatter('%(levelname)s:%(name)s:%(message)s')
+        # 时间精确到毫秒
+        _datefmt = "%Y-%m-%d %H:%M:%S"
+        _file_fmt = "%(asctime)s.%(msecs)03d - %(name)s - %(levelname)s - %(message)s"
+        _console_fmt = "%(asctime)s.%(msecs)03d %(levelname)s:%(name)s:%(message)s"
+        file_formatter = logging.Formatter(_file_fmt, datefmt=_datefmt)
+        console_formatter = logging.Formatter(_console_fmt, datefmt=_datefmt)
 
         file_handler.setFormatter(file_formatter)
         console_handler.setFormatter(console_formatter)
@@ -188,8 +195,46 @@ class EdgexArb:
             on_edgex_order_update=self._handle_edgex_order_update
         )
         self.order_manager.set_callbacks(
-            on_order_filled=self._handle_lighter_order_filled
+            on_order_filled=self._handle_lighter_order_filled,
+            check_should_cancel_edgex_order=self._should_cancel_edgex_order,
         )
+
+    def _should_cancel_edgex_order(self, side: str) -> bool:
+        """True 表示价差不满足优势范围，应取消 EdgeX 挂单。"""
+        ex_bid, ex_ask = self.order_book_manager.get_edgex_bbo()
+        li_bid, li_ask = self.order_book_manager.get_lighter_bbo()
+        if ex_bid is None or ex_ask is None or li_bid is None or li_ask is None:
+            return False
+        diff_long = float(li_bid - ex_ask)
+        diff_short = float(ex_bid - li_ask)
+        if side.lower() == "buy":
+            return diff_long <= self._current_th_long
+        return diff_short <= self._current_th_short
+
+    async def _balance_position_with_lighter(self) -> bool:
+        """用 Lighter 市价单（激进限价）平衡净仓位，使净仓趋近于 0。成功返回 True。"""
+        if not self.position_tracker or not self.order_manager.lighter_client:
+            return False
+        net = self.position_tracker.get_net_position()
+        if abs(net) <= self.position_zero_threshold:
+            return True
+        side = "sell" if net > 0 else "buy"
+        size = abs(net)
+        self.logger.info(
+            "仓位不平衡，Lighter 市价平衡: %s %s (净仓 %s)",
+            side,
+            size,
+            net,
+        )
+        try:
+            oid = await self.order_manager.place_lighter_flatten_order(side, size)
+            if oid:
+                self.logger.info("Lighter 平衡单已提交: %s", oid)
+                await asyncio.sleep(self.flatten_sleep_sec)
+                return True
+        except Exception as e:
+            self.logger.error("Lighter 平衡单失败: %s", e)
+        return False
 
     def _handle_lighter_order_filled(self, order_data: dict):
         """Handle Lighter order fill."""
@@ -222,6 +267,22 @@ class EdgexArb:
                 side=order_data['side'],
                 price=str(order_data['avg_filled_price']),
                 quantity=str(order_data['filled_base_amount'])
+            )
+
+            qty = Decimal(str(order_data['filled_base_amount']))
+            ex_price = self.order_manager.current_lighter_price
+            li_price = order_data['avg_filled_price']
+            if order_data['is_ask']:
+                trade_pnl = (li_price - ex_price) * qty
+            else:
+                trade_pnl = (ex_price - li_price) * qty
+            self.total_btc_traded += qty
+            self.total_pnl += trade_pnl
+            self.logger.info(
+                "📊 累计成交 %s BTC | 累计盈亏 %s USDT (本笔 %s USDT)",
+                self.total_btc_traded,
+                self.total_pnl.quantize(Decimal("0.01")),
+                trade_pnl.quantize(Decimal("0.01")),
             )
 
             # Mark execution as complete
@@ -631,6 +692,8 @@ class EdgexArb:
         cycle_interval = 1.0
         balance_check_interval = 10
         last_balance_check = 0.0
+        position_balance_interval = 60
+        last_position_balance_check = 0.0
 
         while not self.stop_flag:
             cycle_start = time.time()
@@ -691,6 +754,7 @@ class EdgexArb:
                         f"【edgeX Maker套利】【{ACCOUNT_LABEL}】整点/半点\n"
                         f"EdgeX 可用 {eb_s} U 仓位 {ex_pos:.4f}\n"
                         f"Lighter 可用 {lb_s} U 仓位 {li_pos:.4f}\n"
+                        f"累计成交 {self.total_btc_traded} BTC 累计盈亏 {self.total_pnl:.2f} U\n"
                         f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
                     )
                     if send_telegram(txt, self.logger):
@@ -729,14 +793,40 @@ class EdgexArb:
                 break
 
             if self.position_tracker.get_current_edgex_position() < self.max_position and long_ex:
+                self._current_th_long = th_long
+                self._current_th_short = th_short
                 self._log_trigger_bbo("long", ex_best_bid, ex_best_ask, lighter_bid, lighter_ask, diff_long, avg_long)
                 await self._execute_long_trade()
+                n = await self.order_manager.cancel_all_edgex_open_orders()
+                if n > 0:
+                    self.logger.info("交易机会结束，已取消 %s 个 EdgeX 未成交挂单", n)
             elif self.position_tracker.get_current_edgex_position() > -1 * self.max_position and short_ex:
+                self._current_th_long = th_long
+                self._current_th_short = th_short
                 self._log_trigger_bbo("short", ex_best_bid, ex_best_ask, lighter_bid, lighter_ask, diff_short, avg_short)
                 await self._execute_short_trade()
+                n = await self.order_manager.cancel_all_edgex_open_orders()
+                if n > 0:
+                    self.logger.info("交易机会结束，已取消 %s 个 EdgeX 未成交挂单", n)
 
             if self.stop_flag:
                 break
+
+            if time.time() - last_position_balance_check >= position_balance_interval:
+                last_position_balance_check = time.time()
+                try:
+                    self.position_tracker.edgex_position = await asyncio.wait_for(
+                        self.position_tracker.get_edgex_position(), timeout=3.0
+                    )
+                    self.position_tracker.lighter_position = await asyncio.wait_for(
+                        self.position_tracker.get_lighter_position(), timeout=3.0
+                    )
+                    net = self.position_tracker.get_net_position()
+                    if abs(net) > self.position_zero_threshold:
+                        self.logger.info("每分钟仓位检查：净仓 %s 不平衡，Lighter 市价平衡", net)
+                        await self._balance_position_with_lighter()
+                except Exception as e:
+                    self.logger.warning("⚠️ 每分钟仓位检查失败: %s", e)
 
             elapsed = time.time() - cycle_start
             await asyncio.sleep(max(0, cycle_interval - elapsed))
@@ -943,6 +1033,11 @@ class EdgexArb:
                 self._exit_reason = "exception"
         finally:
             self.logger.info("🔄 Cleaning up...")
+            self.logger.info(
+                "📊 本周期累计成交 %s BTC | 累计盈亏 %s USDT",
+                self.total_btc_traded,
+                self.total_pnl.quantize(Decimal("0.01")),
+            )
             reason = getattr(self, "_exit_reason", None)
             if reason == "low_balance":
                 suffix = "（可用余额不足）"
@@ -955,7 +1050,8 @@ class EdgexArb:
             else:
                 suffix = ""
             close_msg = (
-                f"【edgeX Maker套利】【{ACCOUNT_LABEL}】程序已关闭{suffix} | "
+                f"【edgeX Maker套利】【{ACCOUNT_LABEL}】程序已关闭{suffix}\n"
+                f"累计成交 {self.total_btc_traded} BTC 累计盈亏 {self.total_pnl:.2f} U | "
                 f"{time.strftime('%Y-%m-%d %H:%M:%S')}"
             )
             if send_telegram(close_msg, self.logger):

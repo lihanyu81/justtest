@@ -3,9 +3,15 @@ import asyncio
 import logging
 import time
 from decimal import Decimal
-from typing import Optional
+from typing import Callable, Optional
 
-from edgex_sdk import Client, OrderSide, CancelOrderParams, GetOrderBookDepthParams
+from edgex_sdk import (
+    Client,
+    OrderSide,
+    CancelOrderParams,
+    GetOrderBookDepthParams,
+    GetActiveOrderParams,
+)
 from lighter.signer_client import SignerClient
 
 
@@ -46,6 +52,7 @@ class OrderManager:
 
         # Callbacks
         self.on_order_filled: Optional[callable] = None
+        self.check_should_cancel_edgex_order: Optional[Callable[[str], bool]] = None
 
     def set_edgex_config(self, client: Client, contract_id: str, tick_size: Decimal):
         """Set EdgeX client and configuration."""
@@ -62,9 +69,12 @@ class OrderManager:
         self.price_multiplier = price_multiplier
         self.tick_size = tick_size
 
-    def set_callbacks(self, on_order_filled: callable = None):
+    def set_callbacks(self, on_order_filled: callable = None,
+                      check_should_cancel_edgex_order: Optional[Callable[[str], bool]] = None):
         """Set callback functions."""
         self.on_order_filled = on_order_filled
+        if check_should_cancel_edgex_order is not None:
+            self.check_should_cancel_edgex_order = check_should_cancel_edgex_order
 
     def round_to_tick(self, price: Decimal) -> Decimal:
         """Round price to tick size."""
@@ -162,11 +172,27 @@ class OrderManager:
         order_id = await self.place_bbo_order(side, quantity)
 
         start_time = time.time()
+        spread_check_interval = 0.01
+        last_spread_check = 0.0
         while not stop_flag:
             if self.edgex_order_status == 'CANCELED':
                 return False
             elif self.edgex_order_status in ['NEW', 'OPEN', 'PENDING', 'CANCELING', 'PARTIALLY_FILLED']:
-                await asyncio.sleep(0.5)
+                now = time.time()
+                if (self.check_should_cancel_edgex_order
+                        and now - last_spread_check >= spread_check_interval
+                        and self.check_should_cancel_edgex_order(side)):
+                    last_spread_check = now
+                    self.logger.info(
+                        "价差不满足优势范围，取消 EdgeX 挂单 order_id=%s",
+                        order_id,
+                    )
+                    try:
+                        cancel_params = CancelOrderParams(order_id=order_id)
+                        await self.edgex_client.cancel_order(cancel_params)
+                    except Exception as e:
+                        self.logger.error("❌ 取消 EdgeX 挂单失败: %s", e)
+                await asyncio.sleep(0.001)
                 if time.time() - start_time > 5:
                     try:
                         cancel_params = CancelOrderParams(order_id=order_id)
@@ -184,6 +210,40 @@ class OrderManager:
                 else:
                     await asyncio.sleep(0.5)
         return True
+
+    async def cancel_all_edgex_open_orders(self) -> int:
+        """取消 EdgeX 本合约下所有未成交挂单，返回取消数量。"""
+        if not self.edgex_client or not self.edgex_contract_id:
+            return 0
+        try:
+            params = GetActiveOrderParams(
+                size="200",
+                offset_data="",
+                filter_contract_id_list=[self.edgex_contract_id],
+            )
+            resp = await self.edgex_client.get_active_orders(params)
+            if not resp or "data" not in resp:
+                return 0
+            order_list = resp["data"].get("dataList", [])
+            count = 0
+            for order in order_list:
+                if not isinstance(order, dict):
+                    continue
+                oid = order.get("id") or order.get("orderId")
+                status = (order.get("status") or "").upper()
+                if not oid or status in ("FILLED", "CANCELED", "CANCELING"):
+                    continue
+                try:
+                    cancel_params = CancelOrderParams(order_id=str(oid))
+                    await self.edgex_client.cancel_order(cancel_params)
+                    count += 1
+                    self.logger.info("已取消 EdgeX 挂单 order_id=%s", oid)
+                except Exception as e:
+                    self.logger.warning("取消 EdgeX 挂单 order_id=%s 失败: %s", oid, e)
+            return count
+        except Exception as e:
+            self.logger.warning("获取/取消 EdgeX 挂单失败: %s", e)
+            return 0
 
     def handle_edgex_order_update(self, order_data: dict):
         """Handle EdgeX order update."""
